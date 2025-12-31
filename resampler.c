@@ -10,18 +10,20 @@
 #define TWOPI (6.283185307179586)
 #endif
 
+static double cutoff = 0.495;
 static int kernel_size = 2000;
 
 int read_input_wave_file(const char *fname, float **sig, int *chans, int *samps, int *rate);
 int write_output_wave_file(const char *fname, const float *sig, int chans, int samps, int rate);
 int resample(const float *insig, int chans, int inrate, int insamps, float **outsig, int *outsamps, int outrate);
+int init_resampling_polyphase_filter(float **h, float ***hs, int L, int M, int K, double f);
 
 int main(int argc, char *argv[])
 {
     float *insig, *outsig;
     int insamps, outsamps;
     int inrate, outrate;
-    int inchans, outchans;
+    int channels;
     int err;
 
     const char *infile = NULL;
@@ -30,18 +32,20 @@ int main(int argc, char *argv[])
     outrate = 44100;
 
     int c;
-    while ((c = getopt(argc, argv, "i:o:r:K:h")) >= 0)
+    while ((c = getopt(argc, argv, "i:o:r:K:c:h")) >= 0)
     {
         if      (c == 'i') infile = optarg;
         else if (c == 'o') outfile = optarg;
         else if (c == 'r') outrate = atoi(optarg);
         else if (c == 'K') kernel_size = atoi(optarg);
+        else if (c == 'c') cutoff = atof(optarg);
         else if (c == 'h')
         {
             fprintf(stderr, "Usage: %s [options] -i <input.wav> -o <output.wav>\n", argv[0]);
-            fprintf(stderr, "Options: -r INT new samplerate [%d]\n", outrate);
-            fprintf(stderr, "         -K INT sinc filter kernel size [%d]\n", kernel_size);
-            fprintf(stderr, "         -h     help message\n");
+            fprintf(stderr, "Options: -r INT   new samplerate [%d]\n", outrate);
+            fprintf(stderr, "         -K INT   sinc filter kernel size [%d]\n", kernel_size);
+            fprintf(stderr, "         -c FLOAT filter cutoff [%.3f]\n", cutoff);
+            fprintf(stderr, "         -h       help message\n");
             return 0;
         }
     }
@@ -55,7 +59,13 @@ int main(int argc, char *argv[])
         return -1;
     }
 
-    err = read_input_wave_file(infile, &insig, &inchans, &insamps, &inrate);
+    if (cutoff <= 0 || cutoff > 0.5)
+    {
+        fprintf(stderr, "error: filter cutoff (-c %.2f) must be in the interval (0, 0.5]\n", cutoff);
+        return -1;
+    }
+
+    err = read_input_wave_file(infile, &insig, &channels, &insamps, &inrate);
 
     if (err < 0)
     {
@@ -63,13 +73,24 @@ int main(int argc, char *argv[])
         return -1;
     }
 
-    err = write_output_wave_file(outfile, insig, inchans, insamps, outrate);
+    err = resample(insig, channels, inrate, insamps, &outsig, &outsamps, outrate);
+
+    if (err < 0)
+    {
+        fprintf(stderr, "error: something went wrong during resampling\n");
+        return -1;
+    }
+
+    err = write_output_wave_file(outfile, outsig, channels, outsamps, outrate);
 
     if (err < 0)
     {
         fprintf(stderr, "error: unable to write output file '%s'\n", outfile);
         return -1;
     }
+
+    free(outsig);
+    free(insig);
 
     return 0;
 }
@@ -152,6 +173,107 @@ int resample(const float *insig, int chans, int inrate, int insamps, float **out
     int downsample; /* downsample factor */
 
     sample_factors(inrate, outrate, &upsample, &downsample);
+
+    int insize = insamps;
+    int outsize = (insize*upsample + downsample - 1) / downsample;
+
+    float *x;
+    float *h;
+    float **hs;
+    float *y;
+
+    x = (float *)insig;
+    y = malloc(outsize*sizeof(float));
+
+    init_resampling_polyphase_filter(&h, &hs, upsample, downsample, kernel_size, cutoff);
+
+    int outcount = outsize;
+    int incount = 0;
+
+    float *yptr = y;
+
+    while (outcount > 0)
+    {
+        int m = incount < kernel_size? incount : kernel_size;
+        int k = incount % upsample;
+        int n = (m - k)/upsample;
+
+        float *xi = x + (incount - k)/upsample;
+        float *hi = hs[k];
+
+        double sample = 0.;
+
+        for (int l = 0; l <= n; ++l)
+        {
+            sample += xi[-l] * hi[l];
+        }
+
+        *yptr++ = sample;
+
+        incount += downsample;
+        outcount--;
+    }
+
+    free(h);
+    free(hs);
+
+    *outsig = y;
+    *outsamps = outsize;
+
+    return 0;
+}
+
+double filter_coef(int i, double fc, int K)
+{
+    int D = K/2;
+
+    if (i == D)
+    {
+        return TWOPI*fc;
+    }
+    else
+    {
+        return (sin(TWOPI*fc*(i-D))/(i-D)) * (0.42 - 0.5*cos((TWOPI*i)/K) + 0.08*cos((2*TWOPI*i)/K));
+    }
+}
+
+int init_resampling_polyphase_filter(float **h, float ***hs, int L, int M, int K, double f)
+{
+    if (!h || !hs || L <= 0 || M <= 0 || K <= 0 || K % 2 != 0 || f <= 0 || f > 0.5)
+        return -1;
+
+    float *hp;
+    float **hsp;
+
+    hp = malloc((K+1)*sizeof(float));
+    hsp = malloc(L*sizeof(float*));
+
+    int D = K/2;
+    double fc = f / (L > M? L : M);
+    double sum = 0.;
+    float *hptr = hp;
+
+    for (int k = 0; k < L; ++k)
+    {
+        int n = (K-k)/L;
+        hsp[k] = hptr;
+
+        for (int l = 0; l <= n; ++l)
+        {
+            double coef = filter_coef(L*l + k, fc, K);
+
+            sum += coef;
+            *hptr++ = coef;
+        }
+    }
+
+    sum /= L;
+
+    for (int i = 0; i <= K; ++i)
+        hp[i] /= sum;
+
+    *h = hp;
+    *hs = hsp;
 
     return 0;
 }

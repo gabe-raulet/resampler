@@ -6,8 +6,15 @@
 #include <math.h>
 #include <sndfile.h>
 
+#ifndef TWOPI
+#define TWOPI (6.283185307179586)
+#endif
+
+static int kernel_size = 2000;
+
 int read_input_wave_file(const char *fname, float **sig, int *chans, int *samps, int *rate);
 int write_output_wave_file(const char *fname, const float *sig, int chans, int samps, int rate);
+int resample(const float *insig, int chans, int inrate, int insamps, float **outsig, int *outsamps, int outrate);
 
 int main(int argc, char *argv[])
 {
@@ -23,15 +30,17 @@ int main(int argc, char *argv[])
     outrate = 44100;
 
     int c;
-    while ((c = getopt(argc, argv, "i:o:r:h")) >= 0)
+    while ((c = getopt(argc, argv, "i:o:r:K:h")) >= 0)
     {
         if      (c == 'i') infile = optarg;
         else if (c == 'o') outfile = optarg;
         else if (c == 'r') outrate = atoi(optarg);
+        else if (c == 'K') kernel_size = atoi(optarg);
         else if (c == 'h')
         {
             fprintf(stderr, "Usage: %s [options] -i <input.wav> -o <output.wav>\n", argv[0]);
             fprintf(stderr, "Options: -r INT new samplerate [%d]\n", outrate);
+            fprintf(stderr, "         -K INT sinc filter kernel size [%d]\n", kernel_size);
             fprintf(stderr, "         -h     help message\n");
             return 0;
         }
@@ -39,6 +48,12 @@ int main(int argc, char *argv[])
 
     if (!infile) { fprintf(stderr, "error: missing -i <input.wav>\n");  return -1; }
     if (!outfile) { fprintf(stderr, "error: missing -o <output.wav>\n");  return -1; }
+
+    if (kernel_size <= 0 || kernel_size % 2 != 0)
+    {
+        fprintf(stderr, "error: kernel size (-K %d) must be a positive even integer\n", kernel_size);
+        return -1;
+    }
 
     err = read_input_wave_file(infile, &insig, &inchans, &insamps, &inrate);
 
@@ -110,6 +125,33 @@ int write_output_wave_file(const char *fname, const float *sig, int chans, int s
 
     sf_writef_float(sf, sig, samps);
     sf_close(sf);
+
+    return 0;
+}
+
+int gcd(int a, int b)
+{
+    int t;
+    while (b != 0) { t = b; b = a % b; a = t; }
+    return a;
+}
+
+void sample_factors(int inrate, int outrate, int *upsample, int *downsample)
+{
+    int d = gcd(inrate, outrate);
+    *upsample = outrate/d;
+    *downsample = inrate/d;
+}
+
+int resample(const float *insig, int chans, int inrate, int insamps, float **outsig, int *outsamps, int outrate)
+{
+    if (!insig || !outsig || !outsamps)
+        return -1;
+
+    int upsample; /* upsample factor */
+    int downsample; /* downsample factor */
+
+    sample_factors(inrate, outrate, &upsample, &downsample);
 
     return 0;
 }

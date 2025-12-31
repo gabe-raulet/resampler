@@ -183,7 +183,7 @@ int resample(const float *insig, int chans, int inrate, int insamps, float **out
     float *y;
 
     x = (float *)insig;
-    y = malloc(outsize*sizeof(float));
+    y = malloc(chans*outsize*sizeof(float));
 
     init_resampling_polyphase_filter(&h, &hs, upsample, downsample, kernel_size, cutoff);
 
@@ -198,17 +198,26 @@ int resample(const float *insig, int chans, int inrate, int insamps, float **out
         int k = incount % upsample;
         int n = (m - k)/upsample;
 
-        float *xi = x + (incount - k)/upsample;
+        float *xi = x + chans*((incount - k)/upsample);
         float *hi = hs[k];
 
-        double sample = 0.;
-
-        for (int l = 0; l <= n; ++l)
+        for (int ch = 0; ch < chans; ++ch)
         {
-            sample += xi[-l] * hi[l];
-        }
+            float *xchan = xi + ch;
+            float *hchan = hi;
 
-        *yptr++ = sample;
+            double sample = 0.;
+
+            for (int l = 0; l <= n; ++l)
+            {
+                sample += *xchan * *hchan;
+
+                hchan++;
+                xchan -= chans;
+            }
+
+            *yptr++ = sample;
+        }
 
         incount += downsample;
         outcount--;
